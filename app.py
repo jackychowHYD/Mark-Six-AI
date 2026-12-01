@@ -14,17 +14,18 @@ except ImportError:
     GITHUB_AVAILABLE = False
 
 # ==========================================
-# 1. 系統設定與資料庫初始化 (同時支援 Excel 與 CSV)
+# 1. 系統設定與資料庫初始化 (防止重設與雲端同步修復版)
 # ==========================================
 BASE_DIR = "." 
 CSV_PATH = os.path.join(BASE_DIR, "marksix_history.csv")
 EXCEL_PATH = os.path.join(BASE_DIR, "marksix_history.xlsx")
+COLS = ['DrawNo', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6', 'Special']
 
 if not os.path.exists(BASE_DIR): 
     os.makedirs(BASE_DIR, exist_ok=True)
 
 def sort_df_by_drawno(df):
-    """針對期數 (DrawNo) 進行純數字解析與精確排序 (例如: 26/001 < 26/010 < 26/102)"""
+    """針對期數 (DrawNo) 進行純數字解析與精確排序 (例如: 26/001 < 26/010 < 26/126)"""
     if df.empty or 'DrawNo' not in df.columns:
         return df
     
@@ -38,71 +39,116 @@ def sort_df_by_drawno(df):
                 pass
         return (0, 0)
 
+    df = df.copy()
     df['_sort_key'] = df['DrawNo'].apply(parse_key)
     df = df.sort_values(by='_sort_key', ascending=True).reset_index(drop=True)
     df = df.drop(columns=['_sort_key'])
     return df
-    
+
+def pull_from_github():
+    """若本機無檔案，嘗試從 GitHub 儲存庫拉取最新的 marksix_history.xlsx"""
+    if GITHUB_AVAILABLE and "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
+        try:
+            g = github.Github(st.secrets["GITHUB_TOKEN"])
+            repo = g.get_repo(st.secrets["GITHUB_REPO"])
+            contents = repo.get_contents("marksix_history.xlsx")
+            with open(EXCEL_PATH, "wb") as f:
+                f.write(contents.decoded_content)
+            return True
+        except Exception:
+            pass
+    return False
+
 def load_history_df():
-    """讀取並合併 Excel 與 CSV 資料庫，依期數數字升序排序"""
+    """優先從 session_state 讀取，其次讀取本機 Excel/CSV 或從 GitHub 拉取"""
+    if "history_df" in st.session_state and not st.session_state["history_df"].empty:
+        return st.session_state["history_df"].copy()
+
+    if not os.path.exists(EXCEL_PATH) and not os.path.exists(CSV_PATH):
+        pull_from_github()
+
     dfs = []
     if os.path.exists(EXCEL_PATH):
         try:
-            dfs.append(pd.read_excel(EXCEL_PATH))
+            df_xl = pd.read_excel(EXCEL_PATH)
+            if not df_xl.empty:
+                dfs.append(df_xl)
         except Exception:
             pass
     if os.path.exists(CSV_PATH):
         try:
-            dfs.append(pd.read_csv(CSV_PATH))
+            df_csv = pd.read_csv(CSV_PATH)
+            if not df_csv.empty:
+                dfs.append(df_csv)
         except Exception:
             pass
             
     if dfs:
         combined = pd.concat(dfs, ignore_index=True)
+        combined = combined.dropna(subset=['DrawNo'])
         combined['DrawNo'] = combined['DrawNo'].astype(str).str.strip()
+        combined = combined[combined['DrawNo'] != ""]
         combined = combined.drop_duplicates(subset=['DrawNo'], keep='last')
-        return sort_df_by_drawno(combined)
+        sorted_df = sort_df_by_drawno(combined)
+        st.session_state["history_df"] = sorted_df.copy()
+        return sorted_df
         
-    return pd.DataFrame(columns=['DrawNo', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6', 'Special'])
+    empty_df = pd.DataFrame(columns=COLS)
+    st.session_state["history_df"] = empty_df.copy()
+    return empty_df
 
 def sync_to_github():
-    """若設定了 GitHub Token，自動將最新 Excel 檔案同步回 GitHub 儲存庫"""
+    """若設定了 GitHub Token，自動將最新 Excel 與 CSV 同步回 GitHub 儲存庫"""
     if GITHUB_AVAILABLE and "GITHUB_TOKEN" in st.secrets and "GITHUB_REPO" in st.secrets:
         try:
             g = github.Github(st.secrets["GITHUB_TOKEN"])
             repo = g.get_repo(st.secrets["GITHUB_REPO"])
             
-            with open(EXCEL_PATH, "rb") as f:
-                content_bytes = f.read()
-                
-            contents = repo.get_contents("marksix_history.xlsx")
-            repo.update_file(
-                path="marksix_history.xlsx",
-                message="🤖 Streamlit App Auto-Update Mark Six History",
-                content=content_bytes,
-                sha=contents.sha
-            )
+            for filename in ["marksix_history.xlsx", "marksix_history.csv"]:
+                if os.path.exists(filename):
+                    with open(filename, "rb") as f:
+                        content_bytes = f.read()
+                    try:
+                        contents = repo.get_contents(filename)
+                        repo.update_file(
+                            path=filename,
+                            message="🤖 Streamlit App Auto-Update Mark Six History",
+                            content=content_bytes,
+                            sha=contents.sha
+                        )
+                    except github.UnknownObjectException:
+                        repo.create_file(
+                            path=filename,
+                            message="🤖 Streamlit App Create Mark Six History",
+                            content=content_bytes
+                        )
             st.toast("☁️ 已成功自動同步歷史紀錄至 GitHub 儲存庫！", icon="✅")
         except Exception as e:
             st.warning(f"⚠️ GitHub 自動同步失敗: {e}")
 
-def save_history_df(df):
-    """同步儲存至 Excel (.xlsx) 與 CSV (.csv)，確保排序正確並同步雲端"""
+def save_history_df(df, push_github=True):
+    """同步儲存至 session_state、Excel (.xlsx) 與 CSV (.csv)"""
+    if df.empty:
+        return
+    df = df.dropna(subset=['DrawNo']).copy()
     df['DrawNo'] = df['DrawNo'].astype(str).str.strip()
+    df = df[df['DrawNo'] != ""]
     df = df.drop_duplicates(subset=['DrawNo'], keep='last')
     df = sort_df_by_drawno(df)
     
+    st.session_state["history_df"] = df.copy()
     df.to_csv(CSV_PATH, index=False)
     try:
         df.to_excel(EXCEL_PATH, index=False)
     except Exception as e:
         st.warning(f"⚠️ Excel 檔案寫入提示: {e}")
         
-    sync_to_github()
+    if push_github:
+        sync_to_github()
 
-# 初始化資料庫
-df_init = load_history_df()
-save_history_df(df_init)
+# 僅在初次載入時初始化（不覆寫現有檔案、不觸發空白 GitHub 推送）
+if "history_df" not in st.session_state:
+    load_history_df()
 
 st.set_page_config(page_title="Mark Six AI Pro - 波色馬可夫過濾版", layout="wide", page_icon="🍀") 
 st.title("🍀 終極六合彩 AI 多模型預測系統 (生肖五行 + 馬可夫波色過濾版)") 
@@ -112,11 +158,8 @@ st.info("⚠️ **系統免責聲明**：根據數學 nCr 計算，六合彩中�
 # 2. 獨立零侵入性波色馬可夫過濾器 (MarkSixColorFilter)
 # ==========================================
 class MarkSixColorFilter:
-    """
-    香港六合彩波色馬可夫轉移過濾器 (零侵入性設計)
-    """
+    """香港六合彩波色馬可夫轉移過濾器"""
     def __init__(self):
-        # 官方波色固定對照字典
         self.RED = {1, 2, 7, 8, 12, 13, 18, 19, 23, 24, 29, 30, 34, 35, 40, 45, 46}
         self.BLUE = {3, 4, 9, 10, 14, 15, 20, 25, 26, 31, 32, 36, 37, 41, 42, 47, 48}
         self.GREEN = {5, 6, 11, 16, 17, 21, 22, 27, 28, 33, 38, 39, 43, 44, 49}
@@ -126,7 +169,6 @@ class MarkSixColorFilter:
         self.allowed_states = []
 
     def _get_color_state(self, numbers):
-        """將 6 個號碼轉換為波色狀態字串 (如: '3R2B1G')"""
         r, b, g = 0, 0, 0
         for num in numbers:
             num = int(num)
@@ -139,11 +181,9 @@ class MarkSixColorFilter:
         return f"{r}R{b}B{g}G"
 
     def fit(self, history_df, columns=['N1', 'N2', 'N3', 'N4', 'N5', 'N6']):
-        """訓練馬可夫一階波色狀態轉移矩陣"""
         if history_df.empty or len(history_df) < 2:
             return self
 
-        # 轉換歷史記錄為波色狀態序列
         states = []
         for _, row in history_df.iterrows():
             nums = [row[col] for col in columns if col in row]
@@ -154,8 +194,6 @@ class MarkSixColorFilter:
             return self
 
         self.last_state = states[-1]
-
-        # 建立一階轉移矩陣
         self.transition_matrix = {}
         for i in range(len(states) - 1):
             curr_s = states[i]
@@ -167,9 +205,7 @@ class MarkSixColorFilter:
         return self
 
     def predict_allowed_states(self, top_n=3):
-        """根據上一期波色狀態，預測下一期機率最高的前 N 個波色狀態 (白名單)"""
         if not self.last_state or self.last_state not in self.transition_matrix:
-            # 若缺乏轉移記錄，預設開放常規熱門波色組合
             self.allowed_states = ["2R2B2G", "3R2B1G", "2R3B1G", "3R1B2G", "1R3B2G", "2R1B3G", "1R2B3G"]
             return self.allowed_states[:top_n]
 
@@ -179,17 +215,10 @@ class MarkSixColorFilter:
         return self.allowed_states
 
     def filter_combinations(self, combinations_list):
-        """核心過濾接口：僅保留符合白名單狀態的組合"""
         if not self.allowed_states:
             return combinations_list
 
-        filtered = []
-        for combo in combinations_list:
-            state = self._get_color_state(combo)
-            if state in self.allowed_states:
-                filtered.append(combo)
-
-        # 若完全沒有組合通過過濾，回傳原始組合以防止返回空列表
+        filtered = [combo for combo in combinations_list if self._get_color_state(combo) in self.allowed_states]
         return filtered if filtered else combinations_list
 
 # ==========================================
@@ -230,9 +259,7 @@ WUXING_TAILS = {
 def validate_combination(drawn):
     """檢查總和 (140-210)、奇偶比例及連號限制"""
     nums = sorted(drawn)
-    
-    total_sum = sum(nums)
-    if not (140 <= total_sum <= 210):
+    if not (140 <= sum(nums) <= 210):
         return False
         
     odds = sum(1 for n in nums if n % 2 != 0)
@@ -302,7 +329,12 @@ def get_zodiac_prediction(main_zodiac, wuxing_pref, strategy_mode, history_df_su
             w += 1.5
             
         if "盲抽" not in strategy_mode:
-            f_score = (freq_50.get(num, 0) * 0.6) + (freq_200.get(num, 0) * 0.4)
+            if "近 50 期" in strategy_mode:
+                f_score = freq_50.get(num, 0)
+            elif "近 200 期" in strategy_mode:
+                f_score = freq_200.get(num, 0)
+            else:
+                f_score = (freq_50.get(num, 0) * 0.6) + (freq_200.get(num, 0) * 0.4)
             w += (f_score * 10.0)
             
         weights[num] = max(0.01, w)
@@ -311,7 +343,6 @@ def get_zodiac_prediction(main_zodiac, wuxing_pref, strategy_mode, history_df_su
     pool_weights = np.array([weights[n] for n in pool_nums])
     pool_probs = pool_weights / np.sum(pool_weights)
     
-    # 訓練波色馬可夫過濾器並取得白名單
     color_filter = MarkSixColorFilter()
     color_filter.fit(df, columns=['N1', 'N2', 'N3', 'N4', 'N5', 'N6'])
     allowed_colors = color_filter.predict_allowed_states(top_n=3)
@@ -326,7 +357,6 @@ def get_zodiac_prediction(main_zodiac, wuxing_pref, strategy_mode, history_df_su
             if len(candidate_pool) >= 50:
                 break
                 
-    # 使用波色馬可夫過濾器篩選號碼
     final_filtered = color_filter.filter_combinations(candidate_pool)
     if final_filtered:
         return final_filtered[0], san_he_list, liu_he_zodiac, chong_zodiac, allowed_colors
@@ -365,11 +395,7 @@ def run_backtest(target_periods, main_zodiac, wuxing_key, strategy_mode):
         return None, "數據庫歷史期數不足，無法執行回測。"
         
     actual_periods = min(target_periods, total_records - 1)
-    
-    stats = {
-        "頭獎": 0, "二獎": 0, "三獎": 0, "四獎": 0,
-        "五獎": 0, "六獎": 0, "七獎": 0, "未中獎": 0
-    }
+    stats = {k: 0 for k in ["頭獎", "二獎", "三獎", "四獎", "五獎", "六獎", "七獎", "未中獎"]}
     
     total_cost = actual_periods * 10
     total_prize = 0
@@ -380,12 +406,10 @@ def run_backtest(target_periods, main_zodiac, wuxing_key, strategy_mode):
         target_row = df.iloc[i]
         
         draw_no = target_row['DrawNo']
-        actual_main = [target_row['N1'], target_row['N2'], target_row['N3'], 
-                       target_row['N4'], target_row['N5'], target_row['N6']]
-        actual_special = target_row['Special']
+        actual_main = [int(target_row[c]) for c in ['N1', 'N2', 'N3', 'N4', 'N5', 'N6']]
+        actual_special = int(target_row['Special'])
         
         pred_nums, _, _, _, _ = get_zodiac_prediction(main_zodiac, wuxing_key, strategy_mode, history_df_subset=past_df)
-        
         prize_name, prize_money = evaluate_ticket(actual_main, actual_special, pred_nums)
         
         stats[prize_name] += 1
@@ -402,7 +426,7 @@ def run_backtest(target_periods, main_zodiac, wuxing_key, strategy_mode):
     net_profit = total_prize - total_cost
     roi = (net_profit / total_cost) * 100 if total_cost > 0 else 0
     
-    summary = {
+    return {
         "actual_periods": actual_periods,
         "total_cost": total_cost,
         "total_prize": total_prize,
@@ -410,9 +434,7 @@ def run_backtest(target_periods, main_zodiac, wuxing_key, strategy_mode):
         "roi": roi,
         "stats": stats,
         "logs": pd.DataFrame(history_logs)
-    }
-    
-    return summary, None
+    }, None
 
 # ==========================================
 # 6. 網頁介面 (Streamlit UI)
@@ -424,8 +446,13 @@ with col1:
     
     strategy = st.radio( 
         "選擇數據分析與動態權重策略:", 
-        ("1. 完全隨機選號 (盲抽)", "2. 動態權重隨機選號 (60%近50期 + 40%近200期動量)"), 
-        index=1 
+        (
+            "1. 完全隨機選號 (盲抽)", 
+            "2. 近 50 期 (捕捉短期旺門動量)", 
+            "3. 近 200 期 (捕捉長期均值頻率)",
+            "4. 動態權重混合 (60%近50期 + 40%近200期)"
+        ), 
+        index=3 
     )
 
     st.markdown("---")
@@ -457,7 +484,7 @@ with col2:
     
     with tab1:
         with st.expander("📝 1. 手動輸入單期開獎結果", expanded=True):
-            draw_no = st.text_input("期數 (例: 26/072)") 
+            draw_no = st.text_input("期數 (例: 26/126)") 
             nums_input = st.text_input("6 個號碼 (以逗號分隔, 例: 6,14,22,28,42,45)") 
             spec = st.number_input("特別號", 1, 49, step=1)
 
@@ -468,14 +495,15 @@ with col2:
                         if len(num_list) == 6:
                             df_curr = load_history_df()
                             new_row = pd.DataFrame([{
-                                'DrawNo': draw_no, 
+                                'DrawNo': draw_no.strip(), 
                                 'N1': num_list[0], 'N2': num_list[1], 'N3': num_list[2], 
                                 'N4': num_list[3], 'N5': num_list[4], 'N6': num_list[5], 
                                 'Special': spec
                             }])
                             df_updated = pd.concat([df_curr, new_row], ignore_index=True)
-                            save_history_df(df_updated)
-                            st.success(f"✅ 第 {draw_no} 期紀錄已成功儲存至 Excel/CSV！")
+                            save_history_df(df_updated, push_github=True)
+                            st.success(f"✅ 第 {draw_no} 期紀錄已成功儲存！目前共 {len(st.session_state['history_df'])} 期。")
+                            st.rerun()
                         else:
                             st.error("⚠️ 請確保剛好輸入 6 個號碼，並以逗號分隔。")
                     except ValueError:
@@ -492,14 +520,14 @@ with col2:
                     else:
                         up_df = pd.read_csv(uploaded_file)
                     
-                    req_cols = ['DrawNo', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6', 'Special']
-                    if all(c in up_df.columns for c in req_cols):
+                    if all(c in up_df.columns for c in COLS):
                         df_curr = load_history_df()
-                        merged_df = pd.concat([df_curr, up_df[req_cols]], ignore_index=True)
-                        save_history_df(merged_df)
-                        st.success("✅ 批次歷史數據已成功更新至資料庫！")
+                        merged_df = pd.concat([df_curr, up_df[COLS]], ignore_index=True)
+                        save_history_df(merged_df, push_github=True)
+                        st.success(f"✅ 批次歷史數據已成功更新！目前共 {len(st.session_state['history_df'])} 期。")
+                        st.rerun()
                     else:
-                        st.error(f"⚠️ 檔案欄位不合規，需包含: {', '.join(req_cols)}")
+                        st.error(f"⚠️ 檔案欄位不合規，需包含: {', '.join(COLS)}")
                 except Exception as e:
                     st.error(f"⚠️ 檔案讀取失敗: {e}")
 
@@ -518,12 +546,11 @@ with col2:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
 
-        st.dataframe(df_display, use_container_width=True)
+        st.dataframe(df_display.tail(20), use_container_width=True)
 
     with tab2:
-        st.caption("⚙️ 使用 60/40 動態權重 + 馬可夫波色過濾器，模擬滾動投注歷史資料庫進行真實勝率測試")
-        
-        backtest_periods = st.number_input("設定回測模擬期數 (例: 500 期)", min_value=10, max_value=2000, value=500, step=10)
+        st.caption("⚙️ 使用動態權重 + 馬可夫波色過濾器，模擬滾動投注歷史資料庫進行真實勝率測試")
+        backtest_periods = st.number_input("設定回測模擬期數 (例: 200 期)", min_value=10, max_value=2000, value=100, step=10)
         
         if st.button("🚀 啟動波色馬可夫演算法歷史模擬回測"):
             with st.spinner("⏳ 正在對歷史數據進行滾動式模擬回測，請稍候..."):
@@ -552,15 +579,3 @@ with col2:
                     st.markdown("---")
                     st.subheader("📋 回測詳細對獎明細")
                     st.dataframe(res['logs'], use_container_width=True)
-
-
-# ==========================================
-# 7. 獨立調用範例 (可直接在其他腳本呼叫)
-# ==========================================
-"""
-使用範例：
-filter_tool = MarkSixColorFilter()
-filter_tool.fit(df_history, columns=['N1','N2','N3','N4','N5','N6']) # 訓練馬可夫轉移
-allowed = filter_tool.predict_allowed_states(top_n=3)              # 預測下期波色白名單
-final_picks = filter_tool.filter_combinations(preds)               # 一鍵過濾！
-"""

@@ -2,6 +2,6 @@ streamlit
 pandas
 numpy
 openpyxl
+PyGithub
 requests
 beautifulsoup4
-PyGithub
